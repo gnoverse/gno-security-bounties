@@ -215,6 +215,12 @@ The test suite covers:
   `r/gnoland/security_bounties/v1/filetests/z_govdao_payout_filetest.gno`,
   including a moderator hot-swapping a bounty amount after proposal creation
   and the payout being rejected with no state or coin movement;
+- full smoke test in
+  `r/gnoland/security_bounties/v1/filetests/z_smoke_filetest.gno`: two
+  moderators add 12 bounties (multi-denom, optional address), edit/remove some,
+  fund the realm bank, reject a hot-swapped GovDAO payout, then execute two
+  GovDAO payout batches and verify recipient balances, bank balance, payout
+  history, statuses, and rendered pages;
 - render pagination, status filtering, sanitization, and not-found handling;
 - upgrade forwarding inside the realm and across a foreign realm boundary
   (fixture) including auth, proxy-bank payout, and ownership sync.
