@@ -203,11 +203,11 @@ func coinsEqual(a, b chain.Coins) bool {
 
 // addToTotal accumulates a coin amount in totals, rejecting int64 overflow.
 func addToTotal(totals map[string]int64, c chain.Coin) error {
-	cur := totals[c.Denom]
-	if cur > maxInt64-c.Amount {
+	running := totals[c.Denom]
+	if running > maxInt64-c.Amount {
 		return errors.New("coin total overflow")
 	}
-	totals[c.Denom] = cur + c.Amount
+	totals[c.Denom] = running + c.Amount
 	return nil
 }
 
