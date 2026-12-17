@@ -13,6 +13,9 @@ import (
 	"gno.land/r/gov/dao"
 )
 
+// Payout executes an atomic payout batch. Only the current owner may call it.
+// Every record is revalidated against the stored bounty and username binding;
+// if any record mismatches, the whole transaction panics before coins move.
 func Payout(cur realm, records []bt.Record) {
 	if err := payoutDispatch(0, cur, records); err != nil {
 		panic(err.Error())
@@ -20,16 +23,6 @@ func Payout(cur realm, records []bt.Record) {
 }
 
 func payoutDispatch(_ int, rlm realm, records []bt.Record) error {
-	if upgraded != nil {
-		return upgraded.Payout(0, rlm, records)
-	}
-	return payoutV1(0, rlm, records)
-}
-
-func payoutV1(_ int, rlm realm, records []bt.Record) error {
-	if err := requireLive(0, rlm); err != nil {
-		return err
-	}
 	return auth.DoByPrevious(0, rlm, "payout", func() error {
 		return executePayout(0, rlm, records)
 	})
@@ -43,6 +36,7 @@ func checkPayoutRecords(records []bt.Record) ([]*bountyRecord, []bt.Record, map[
 		return nil, nil, nil, errors.New("payout request is empty")
 	}
 	seen := make(map[int64]bool, len(records))
+	targets := make(map[string]address)
 	recs := make([]*bountyRecord, len(records))
 	norm := make([]bt.Record, len(records))
 	totals := make(map[string]int64)
@@ -61,11 +55,27 @@ func checkPayoutRecords(records []bt.Record) ([]*bountyRecord, []bt.Record, map[
 		if rec.paid {
 			return nil, nil, nil, errors.New("bounty is already paid: " + strconv.FormatInt(r.ID, 10))
 		}
-		if !rec.recipientAddr.IsValid() {
-			return nil, nil, nil, errors.New("bounty has no valid payout address: " + strconv.FormatInt(r.ID, 10))
+		if rec.recipientAddr == "" {
+			return nil, nil, nil, errors.New("bounty has no payout address: " + strconv.FormatInt(r.ID, 10))
 		}
-		if r.Target != rec.recipientAddr {
+		target, err := recipientAddress(rec.recipientName, rec.recipientAddr)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if r.Target != target {
 			return nil, nil, nil, errors.New("recipient address mismatch for bounty: " + strconv.FormatInt(r.ID, 10))
+		}
+		key := recipientKey(rec.recipientName)
+		if other, ok := targets[key]; ok && other != target {
+			return nil, nil, nil, errors.New("conflicting addresses for the same recipient")
+		}
+		targets[key] = target
+		if upgraded != nil {
+			active, ok := upgraded.GetBounty(r.ID)
+			if !ok || active.ID != r.ID || active.Status != bt.StatusUnpaid ||
+				active.RecipientName != rec.recipientName || active.RecipientAddr != target || !coinsEqual(active.Amount, rec.amount) {
+				return nil, nil, nil, errors.New("upgrade bounty differs from router record")
+			}
 		}
 		reqAmount, err := copyValidatedCoins(r.Amount)
 		if err != nil {
@@ -80,7 +90,7 @@ func checkPayoutRecords(records []bt.Record) ([]*bountyRecord, []bt.Record, map[
 			}
 		}
 		recs[i] = rec
-		norm[i] = bt.Record{ID: rec.id, Target: rec.recipientAddr, Amount: cloneCoins(rec.amount)}
+		norm[i] = bt.Record{ID: rec.id, Target: target, Amount: reqAmount}
 	}
 	return recs, norm, totals, nil
 }
@@ -98,8 +108,16 @@ func executePayout(_ int, rlm realm, records []bt.Record) error {
 			return errors.New("insufficient realm balance for denom: " + denom)
 		}
 	}
-	for i := range recs {
-		sendBanker.SendCoins(from, recs[i].recipientAddr, norm[i].Amount)
+	if upgraded != nil {
+		// Pass only the live proxy token and an independent copy. Both direct
+		// and GovDAO calls spend from the same bank and journal once in v1.
+		if err := upgraded.Payout(0, rlm, cloneRecords(norm)); err != nil {
+			return err
+		}
+	} else {
+		for _, record := range norm {
+			sendBanker.SendCoins(from, record.Target, record.Amount)
+		}
 	}
 	payoutID := nextPayoutID
 	nextPayoutID++
@@ -107,21 +125,23 @@ func executePayout(_ int, rlm realm, records []bt.Record) error {
 	payoutRec := &payoutRecord{
 		id:      payoutID,
 		height:  height,
-		records: cloneRecords(norm),
+		records: norm,
+		total:   totalsString(totals),
 	}
 	payouts.Set(idKey(payoutID), payoutRec)
 	for i := range recs {
 		rec := recs[i]
+		unpaidIndex.remove(rec)
+		recipientAddresses.Set(recipientKey(rec.recipientName), norm[i].Target)
 		rec.paid = true
 		rec.paidAt = height
-		rec.paidTo = rec.recipientAddr
+		rec.paidTo = norm[i].Target
 		rec.payoutID = payoutID
-		bounties.Set(idKey(rec.id), rec)
-		chain.Emit("BountyPaid",
+		paidIndex.add(rec)
+		emitAmount("BountyPaid", rec.amount,
 			"id", strconv.FormatInt(rec.id, 10),
 			"payout", strconv.FormatInt(payoutID, 10),
-			"target", rec.recipientAddr.String(),
-			"amount", rec.amount.String(),
+			"target", rec.paidTo.String(),
 		)
 	}
 	chain.Emit("PayoutExecuted",
@@ -134,21 +154,22 @@ func executePayout(_ int, rlm realm, records []bt.Record) error {
 
 // NewPayoutProposal builds a GovDAO proposal that, when executed, performs a
 // payout only if the passed records still exactly match the moderator-written
-// bounty records.  On any mismatch the executor returns an error and no state
+// bounty records. On any mismatch the executor returns an error and no state
 // or coins move.
+//
+// The description renders each recipient through r/sys/users when registered,
+// otherwise using the stored recipient name. This proposal executes only while
+// the realm's owner authority is still gno.land/r/gov/dao; after ownership is
+// transferred elsewhere, GovDAO is no longer authorized to execute it.
 func NewPayoutProposal(cur realm, records []bt.Record) dao.ProposalRequest {
-	if upgraded != nil {
-		return toProposalRequest(upgraded.NewPayoutProposal(cross(cur), records))
-	}
 	// Validate now for early feedback and build an owned snapshot so the
 	// proposal never aliases the caller's slice.
 	recs, norm, _, err := checkPayoutRecords(records)
 	if err != nil {
 		panic(err.Error())
 	}
-	snapshot := cloneRecords(norm)
 	var desc strings.Builder
-	desc.WriteString("This proposal approves a security bounty payout that must exactly match the moderators' on-chain bounty records.\n\n")
+	desc.WriteString("Approve the following security bounty payments:\n\n")
 	for i, r := range norm {
 		rec := recs[i]
 		desc.WriteString("- Bounty #")
@@ -158,13 +179,13 @@ func NewPayoutProposal(cur realm, records []bt.Record) dao.ProposalRequest {
 		desc.WriteString(" to ")
 		desc.WriteString(sanitize.InlineCode(r.Target.String()))
 		desc.WriteString(" (recipient: ")
-		desc.WriteString(sanitize.InlineText(rec.recipientName))
+		desc.WriteString(recipientDisplay(rec))
 		desc.WriteString(")\n")
 	}
-	desc.WriteString("\nIf the moderator changes, removes, or pays any listed bounty before execution, this proposal's payout aborts entirely.")
+	desc.WriteString("\nAt execution, every ID must still be unpaid with the exact target address and full coin amount shown. A missing bounty, mismatch or conflicting username binding cancels the entire batch. Names are shown for context; editing a name or other descriptive field alone does not cancel payment.")
 
 	cb := func(cur realm) error {
-		return payoutDispatch(0, cur, snapshot)
+		return payoutDispatch(0, cur, norm)
 	}
 	e := dao.NewSimpleExecutor(0, cur, cb, "Security bounty payout")
 	return dao.NewProposalRequest("Pay Security Bounties", desc.String(), e)

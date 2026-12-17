@@ -4,6 +4,8 @@ import (
 	bt "gno.land/p/gnoland/security_bounties/v1"
 )
 
+// BountyCount returns the number of live bounty records, forwarding to the
+// active upgrade implementation when set.
 func BountyCount() int64 {
 	if upgraded != nil {
 		return upgraded.BountyCount()
@@ -11,6 +13,8 @@ func BountyCount() int64 {
 	return int64(bounties.Size())
 }
 
+// GetBounty returns a copied snapshot of bounty id and reports whether it
+// exists. It forwards to the active upgrade implementation when set.
 func GetBounty(id int64) (bt.Bounty, bool) {
 	if upgraded != nil {
 		return upgraded.GetBounty(id)
@@ -22,6 +26,8 @@ func GetBounty(id int64) (bt.Bounty, bool) {
 	return toBounty(rec), true
 }
 
+// ListBounties returns copied bounty snapshots starting at offset, using the
+// v1 listing limit. It forwards to the active upgrade implementation when set.
 func ListBounties(offset, count int) []bt.Bounty {
 	if upgraded != nil {
 		return upgraded.ListBounties(offset, count)
@@ -53,6 +59,8 @@ func ListBounties(offset, count int) []bt.Bounty {
 	return out
 }
 
+// PayoutCount returns the number of payout batches, forwarding to the active
+// upgrade implementation when set.
 func PayoutCount() int64 {
 	if upgraded != nil {
 		return upgraded.PayoutCount()
@@ -60,6 +68,8 @@ func PayoutCount() int64 {
 	return int64(payouts.Size())
 }
 
+// GetPayout returns a copied snapshot of payout batch id and reports whether
+// it exists. It forwards to the active upgrade implementation when set.
 func GetPayout(id int64) (bt.Payout, bool) {
 	if upgraded != nil {
 		return upgraded.GetPayout(id)
@@ -71,6 +81,8 @@ func GetPayout(id int64) (bt.Payout, bool) {
 	return toPayout(rec), true
 }
 
+// ListPayouts returns copied payout snapshots starting at offset, using the
+// v1 listing limit. It forwards to the active upgrade implementation when set.
 func ListPayouts(offset, count int) []bt.Payout {
 	if upgraded != nil {
 		return upgraded.ListPayouts(offset, count)
@@ -102,6 +114,8 @@ func ListPayouts(offset, count int) []bt.Payout {
 	return out
 }
 
+// ModeratorCount returns the number of configured moderators, forwarding to
+// the active upgrade implementation when set.
 func ModeratorCount() int64 {
 	if upgraded != nil {
 		return upgraded.ModeratorCount()
@@ -109,6 +123,8 @@ func ModeratorCount() int64 {
 	return int64(moderators.Size())
 }
 
+// GetModerators returns configured moderator addresses, forwarding to the
+// active upgrade implementation when set.
 func GetModerators() []address {
 	if upgraded != nil {
 		return upgraded.GetModerators()
@@ -121,13 +137,22 @@ func GetModerators() []address {
 	return out
 }
 
+// IsModerator reports whether addr is a configured moderator. The address is
+// normalized to canonical lowercase Bech32 before lookup; the query forwards
+// to the active upgrade implementation when set.
 func IsModerator(addr address) bool {
+	addr = canonicalAddress(addr)
+	if addr == "" {
+		return false
+	}
 	if upgraded != nil {
 		return upgraded.IsModerator(addr)
 	}
 	return moderators.Has(addr)
 }
 
+// Outline returns the current program outline, forwarding to the active
+// upgrade implementation when set.
 func Outline() string {
 	if upgraded != nil {
 		return upgraded.Outline()
@@ -135,6 +160,8 @@ func Outline() string {
 	return outline
 }
 
+// Authority returns a human-readable description of the owner authority,
+// forwarding to the active upgrade implementation when set.
 func Authority() string {
 	if upgraded != nil {
 		return upgraded.Authority()

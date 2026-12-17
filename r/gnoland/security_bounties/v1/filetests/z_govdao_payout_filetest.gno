@@ -14,13 +14,19 @@ import (
 	daov3init "gno.land/r/gov/dao/init/v0"
 )
 
+// realmPath is the bounty realm under test.
 const realmPath = "gno.land/r/gnoland/security_bounties/v1"
 
+// Shared test addresses for governance and bounty actors.
 var (
-	member    = testutils.TestAddress("member")
+	// member is the GovDAO voter test address.
+	member = testutils.TestAddress("member")
+	// moderator is the bounty moderator test address.
 	moderator = testutils.TestAddress("moderator")
-	alice     = testutils.TestAddress("alice")
-	bob       = testutils.TestAddress("bob")
+	// alice is a bounty recipient test address.
+	alice = testutils.TestAddress("alice")
+	// bob is a bounty recipient test address.
+	bob = testutils.TestAddress("bob")
 )
 
 func init(cur realm) {
@@ -107,7 +113,14 @@ func main(cur realm) {
 		{ID: id1, Target: alice, Amount: chain.Coins{{Denom: "ugnot", Amount: 150}}},
 		{ID: id2, Target: bob, Amount: chain.Coins{{Denom: "ugnot", Amount: 61}}},
 	})
+	println("proposal explains metadata:", strings.Contains(goodReq.Description(), "editing a name or other descriptive field alone does not cancel payment"))
 	goodPid := dao.MustCreateProposal(cross(cur), goodReq)
+	// A correction to the display name preserves the approved ID, address and amount.
+	testing.SetOriginCaller(moderator)
+	testing.SetRealm(testing.NewUserRealm(moderator))
+	bounties.UpdateBounty(cross(cur), id1, "GHSA-aaaa-bbbb-cccc", "Advisory one", "https://example.com/1", "Reported externally", "alice-corrected", alice, chain.Coins{{Denom: "ugnot", Amount: 150}})
+	testing.SetOriginCaller(member)
+	testing.SetRealm(testing.NewUserRealm(member))
 	dao.MustVoteOnProposal(cross(cur), dao.NewVoteRequest(dao.YesVote, goodPid))
 	println("payout executed:", dao.ExecuteProposal(cross(cur), goodPid))
 
@@ -165,6 +178,7 @@ func main(cur realm) {
 // payouts after reject: 0
 // alice balance after reject: 0
 // realm balance after reject: 1000
+// proposal explains metadata: true
 // payout executed: true
 // b1 paid: true 42 1 true
 // b2 paid: true 42 1 true

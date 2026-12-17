@@ -11,7 +11,8 @@ on-chain records.
 | --- | --- | --- |
 | Realm | `gno.land/r/gnoland/security_bounties/v1` | Bounty state, moderator and owner actions, payout execution, rendering, and the v1 upgrade router. |
 | Shared interface | `gno.land/p/gnoland/security_bounties/v1` | Pure data types (`Bounty`, `Record`, `Payout`, `Status`) and the `BountyProgram` interface used for upgrades. |
-| Test fixture | `testdata/fixture_v2` | Test-only realm implementing `BountyProgram` from a foreign realm to exercise upgrade routing. Not intended for deployment. |
+| Test fixture | `testdata/fixture_v2` | Test-only realm implementing `BountyProgram` from a foreign realm to exercise upgrade routing, configuration snapshots, proxy-bank payouts, and rollback synchronization. Not intended for deployment. |
+| User registry | `gno.land/r/sys/users` | External read dependency used only to resolve preferred recipient username links when rendering. |
 
 ## Data model
 
@@ -25,12 +26,29 @@ Each bounty has:
 
 Coin amounts are validated as positive, distinct-denom coin sets (at most 16
 denoms per bounty, denom syntax and length capped); moderator text fields are
-length-capped as well.
+length-capped as well. Home-page unpaid and paid totals use 256-bit unsigned
+arithmetic, so aggregates above the int64 range render correctly. Event amount
+attributes keep their usual `amount` form, or split into `amount_1` and
+`amount_2` when the coin-set string would exceed the 4,096-byte chain limit.
 
 Multiple bounties may cite the same advisory reference. A bounty without a
 payout address can be created and edited, but cannot be paid until a moderator
-sets a valid address. Once paid, a bounty is immutable: recipient, amount, and
+sets a valid address. Recipient names are matched after trimming surrounding
+whitespace and lowercasing. The first successful payout binds that username to
+its target address across all bounties in this realm: a later bounty for the
+same name must use the same address, and a bounty created without an address
+inherits the bound address. A conflicting target must be changed before
+payment can proceed. Once paid, a bounty is immutable: recipient, amount, and
 metadata can no longer be edited or removed, and it cannot be paid again.
+A recipient address cannot be the realm's own address.
+
+The stored recipient name is the moderator-written display value and is used
+with the payout address for username binding. Rendering prefers the current
+`r/sys/users` username when the payout address is registered, producing
+`[@name](/u/name)` links like GovDAO. If no address is set, a matching
+registered username is linked by name; otherwise the stored recipient name is
+escaped and shown as plain text. Registry lookup only affects display and does
+not change stored recipient fields, payout authorization, or binding.
 
 Payout requests are slices of `Record{ID, Target, Amount}`:
 
@@ -60,6 +78,9 @@ Moderators are addresses stored in the realm. A moderator may:
 - edit the program outline (`SetOutline`).
 
 Paid bounties are locked. Moderator checks use the immediate caller address.
+Moderator addresses are normalized to canonical lowercase Bech32 before storage
+or comparison, so an uppercase spelling accepted by `IsValid` cannot create a
+second, unrecognized address.
 
 ### Owner
 
@@ -84,20 +105,36 @@ proposals with MsgRun (the request carries an executor):
 
 - `NewAddModeratorProposal`, `NewRemoveModeratorProposal`;
 - `NewPayoutProposal` (renders every payee, target address, and amount into
-  the proposal description; validates against current bounty records when the
+  the proposal description, preferring registered `r/sys/users` recipient
+  usernames where available; validates against current bounty records when the
   proposal is built and again when it executes, returning an error on mismatch
   so the proposal is rejected rather than paying mismatched data);
 - `NewTransferOwnershipToRealmProposal`,
   `NewTransferOwnershipToAddressProposal`;
 - `NewSetUpgradeProposal`.
 
+All `*Proposal` builders create GovDAO proposal requests: their executors run
+with `gno.land/r/gov/dao` as the previous realm, so they work only while the
+realm's owner authority is still `gno.land/r/gov/dao`. After ownership is
+transferred away from GovDAO, GovDAO proposals for moderator changes, payouts,
+ownership transfers, or upgrades fail the owner authorization check; the new
+owner must use the direct owner entrypoints instead.
+
 Convenience ownership entrypoints:
 
 - `TransferOwnership(cur, newAuthority)` accepts any `authz.Authority`;
+  prebuilt authz member and contract authorities are checked for canonical
+  addresses and valid realm paths;
 - `TransferOwnershipToRealm(cur, realmPath)` installs a `ContractAuthority`
-  for a DAO realm path;
+  for a fully qualified `<chain-domain>/r/...` realm path;
 - `TransferOwnershipToAddress(cur, addr)` installs a `MemberAuthority` for a
-  single account address.
+  single canonical account address.
+
+Realm paths for ownership must include the chain domain (for example
+`gno.land/r/gov/dao`), match the VM package segment grammar, be at most 256
+bytes, and not identify this realm or a `_test` package. Relative paths such
+as `r/gov/dao` are rejected rather than hashing to the wrong authority.
+Owner addresses also cannot be the realm's own address.
 
 When an upgraded implementation is set, ownership transfer is applied to both
 the v1 router authority and the active implementation so they stay in sync.
@@ -108,14 +145,18 @@ the v1 router authority and the active implementation so they stay in sync.
    payout address, and full amount.
 2. A GovDAO member proposes a payout with `NewPayoutProposal` containing the
    records governance intends to approve. The proposal description displays
-   the exact bounty IDs, addresses, and amounts.
+   the exact bounty IDs, target addresses, coin amounts, and recipient names.
+   Names are shown for context; editing a name or other descriptive field
+   alone does not cancel payment.
 3. GovDAO votes and executes. The executor calls `Payout`, which re-checks the
    request against current on-chain bounty records.
-4. If any entry no longer matches (a moderator edited/removed the bounty, or
-   it was paid in another payout), the whole call fails with no coin movement
-   and no status changes. If everything matches and the realm bank covers the
-   batch, all coins are sent, the paid statuses are written, and an immutable
-   payout batch is recorded.
+4. If any entry no longer matches (a moderator changed the ID, target
+   address, or amount; removed the bounty; or it was paid in another payout),
+   or the batch has conflicting addresses for the same normalized username,
+   the whole call fails with no coin movement and no status changes. If
+   everything matches and the realm bank covers the batch, all coins are sent,
+   the paid statuses are written, recipient username bindings are recorded,
+   and an immutable payout batch is recorded.
 5. `/r/gnoland/security_bounties/v1` and the subpages expose which bounties
    are paid, in which payout, at what height, and to which address.
 
@@ -133,8 +174,22 @@ the v1 router authority and the active implementation so they stay in sync.
 | `:payouts/<id>` | Payout batch detail: height and every bounty paid. |
 | `:moderators` | Current moderators and owner authority description. |
 
+List rows link to their detail page while retaining the active `status` and
+`page` query parameters, and detail back-links return to the same filtered or
+paginated list; payout detail back-links retain the payout page. Summary
+counts and status pages are backed by per-status indexes.
+
+Recipient labels in bounty lists and detail pages prefer the current
+`r/sys/users` username resolved from the payout address, or a matching
+registered username when no address is set, and render it as
+`[@name](/u/name)`. Unregistered recipients fall back to the stored
+moderator-written name. The moderators page likewise shows a moderator's
+registered user link followed by the canonical address, or only the address
+when the moderator is not registered.
+
 User/moderator-written inline strings are escaped with
-`gno.land/p/nt/markdown/sanitize/v0`; notes use `sanitize.Block`; the
+`gno.land/p/nt/markdown/sanitize/v0` (registered usernames are validated by
+`r/sys/users`); notes use `sanitize.Block`; the
 moderator outline uses `sanitize.BlockRich` to preserve rich markdown while
 neutralizing block-level markdown hazards. Links are restricted with
 `sanitize.URL`.
@@ -148,12 +203,19 @@ var upgraded bt.BountyProgram // nil when not upgraded
 ```
 
 The shared `BountyProgram` interface in
-`gno.land/p/gnoland/security_bounties/v1` covers all normal realm requests:
-rendering, all read views, moderator actions, owner actions, and proposal
-builders. When `upgraded` is non-nil, every normal exported request forwards
-to the interface implementation (with state-changing methods receiving the
-proxy's live `cur` token as data so the implementation can authorize against
-the original caller and can spend from the proxy realm bank via `rlm`).
+`gno.land/p/gnoland/security_bounties/v1` covers normal realm requests:
+rendering, all read views, moderator actions, and owner actions other than
+upgrade control. When `upgraded` is non-nil, normal read requests forward to
+the interface implementation and normal writes are applied to the
+implementation with the proxy's live `cur` token passed as data so the
+implementation can authorize against the original caller and can spend from
+the proxy realm bank via `rlm`. GovDAO proposal builders
+(`NewPayoutProposal`, `NewAddModeratorProposal`,
+`NewRemoveModeratorProposal`, ownership builders, and
+`NewSetUpgradeProposal`) stay in v1 and are not part of `BountyProgram`;
+their executor callbacks therefore always run in v1's realm context, with the
+live proxy realm and funded bank available even when an implementation is
+installed.
 
 `SetUpgrade(cur, impl)` is the router control and stays in v1 under v1's own
 owner authority, mirroring GovDAO's proxy `UpdateImpl`: the owner can point the
@@ -164,19 +226,49 @@ the GovDAO proposal builder for the same action. A newer realm can implement
 (allocated in the new realm); the owner passes that object to `SetUpgrade` /
 `NewSetUpgradeProposal`.
 
+Every implementation must also provide
+`UpgradeInfo(cur realm) UpgradeInfo`, a crossing read-only method. Its
+crossing receiver calls `bt.NewUpgradeInfo(0, cur, receiver, version, config)`,
+which binds the description to the implementation object and captures the
+implementation realm path. `version` and `config` must identify the code and
+all configuration relevant to governance (for example owner, moderators,
+treasury, or migrated record shape); both must be non-empty strings.
+`NewSetUpgradeProposal` renders the realm, version, and configuration into
+the proposal and rechecks the exact snapshot when the proposal executes, so a
+changed implementation or configuration invalidates the vote.
+
+The v1 router records succeeded writes in its own state while an upgrade is
+active: bounty creation, edits, removals, outline changes, moderator changes,
+owner transfers, recipient bindings, paid statuses, and payout history. It
+rejects a payout request if the active implementation's copy of a bounty no
+longer agrees with v1's record, sends value through the implementation for the
+proxy bank, and records the payout once the implementation succeeds.
+`SetUpgrade(cur, nil)` therefore restores built-in v1 without reviving paid
+bounties or dropping writes made through the router during the upgrade.
+
 Implementation notes for a future version:
 
 - Methods shaped `(_ int, rlm realm, ...)` are called non-crossingly with the
   proxy's live `cur` token. Check `rlm.IsCurrent()`, derive the caller from
   `rlm.Previous().Address()`, and use `rlm` (not a fresh realm assumption) to
-  construct a `BankerTypeRealmSend` banker for the proxy bank.
-- `Render(cur realm, path string) string` is a crossing method.
-- Proposal builders return a `dao.ProposalRequest` boxed in `any` because
-  pure packages cannot import `/r/gov/dao`; v1 type-asserts the result.
+  construct a `BankerTypeRealmSend` banker for the proxy bank. Never store
+  the realm token or a derived banker.
+- `Render(cur realm, path string) string` and
+  `UpgradeInfo(cur realm) UpgradeInfo` are crossing methods;
+  `UpgradeInfo` must have no side effects and must return an info bound to
+  its receiver.
+- Implementations must apply each write exactly once, preserve bounty IDs,
+  and make no side effects when returning an error (the transaction reverts on
+  error, and v1 records successful writes only). Proposal builders are not
+  part of the interface; v1's builders dispatch the resulting mutation through
+  the router.
 - State/authority migration to the new implementation is the deployer's
-  responsibility. The new implementation must initialize its own owner
-  authority consistently with v1 if `TransferOwnership` is expected to keep
-  both layers in sync.
+  responsibility. Initialize the implementation's bounties (including ID
+  counters), moderators, outline, recipient bindings, payout history
+  (including payout IDs), and owner authority from v1 before installing it,
+  and pass that same initialized object to the proposal so both layers agree.
+  Writes made directly to the implementation realm instead of through v1
+  bypass the rollback copy and are not supported.
 
 ## Local development and testing
 
@@ -206,7 +298,9 @@ make test GNO=/tmp/gno
 The test suite covers:
 
 - moderator and owner authorization, moderator/bounty lifecycle, validation,
-  address binding and paid-bounty immutability;
+  canonical addresses, fully qualified owner realm paths, username-wide
+  address binding, self-payment rejection, 256-bit summary totals, long
+  coin-set event splitting, and paid-bounty immutability;
 - payout matching (address, amount, duplicate IDs, unknown IDs, missing
   address, insufficient balance, multi-denom order), atomic batch subset
   payout, double-pay rejection, balances, and payout history;
@@ -221,6 +315,14 @@ The test suite covers:
   fund the realm bank, reject a hot-swapped GovDAO payout, then execute two
   GovDAO payout batches and verify recipient balances, bank balance, payout
   history, statuses, and rendered pages;
-- render pagination, status filtering, sanitization, and not-found handling;
+- render pagination, status filtering, sanitization, not-found handling, and
+  detail navigation preserving page and status filters;
 - upgrade forwarding inside the realm and across a foreign realm boundary
-  (fixture) including auth, proxy-bank payout, and ownership sync.
+  (fixture), including auth, configuration snapshot checks, proposal
+  descriptions, proxy-bank payout, ownership sync, and rollback after
+  upgraded writes and payments in both unit tests and
+  `r/gnoland/security_bounties/v1/filetests/z_govdao_upgrade_filetest.gno`.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE).

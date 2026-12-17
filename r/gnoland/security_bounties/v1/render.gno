@@ -9,6 +9,10 @@ import (
 	"gno.land/p/nt/markdown/sanitize/v0"
 )
 
+// Render renders the realm's markdown interface at path. It is a crossing
+// read entrypoint and forwards to the active upgrade implementation when one
+// is set; otherwise it renders the built-in v1 pages. Recipient labels prefer
+// the current r/sys/users username when one is registered.
 func Render(cur realm, path string) string {
 	if upgraded != nil {
 		return upgraded.Render(cross(cur), path)
@@ -25,11 +29,11 @@ func renderV1(path string) string {
 	case raw == "bounties":
 		return renderBounties(req)
 	case strings.HasPrefix(raw, "bounties/"):
-		return renderBountyDetail(strings.TrimPrefix(raw, "bounties/"))
+		return renderBountyDetail(strings.TrimPrefix(raw, "bounties/"), req)
 	case raw == "payouts":
 		return renderPayouts(req)
 	case strings.HasPrefix(raw, "payouts/"):
-		return renderPayoutDetail(strings.TrimPrefix(raw, "payouts/"))
+		return renderPayoutDetail(strings.TrimPrefix(raw, "payouts/"), req)
 	case raw == "moderators":
 		return renderModerators()
 	default:
@@ -47,6 +51,18 @@ func parsePage(req *realmpath.Request) int {
 		return 1
 	}
 	return n
+}
+
+func pages(req *realmpath.Request, total int) (int, int) {
+	if total == 0 {
+		return 1, 0
+	}
+	last := (total-1)/defaultPageSize + 1
+	page := parsePage(req)
+	if page > last {
+		page = last
+	}
+	return page, last
 }
 
 func realmPageURL(path string, status string, page int) string {
@@ -110,35 +126,12 @@ func renderHome() string {
 		b.WriteString(out)
 	}
 
-	var total, unpaid, paid int64
-	unpaidTotals := make(map[string]int64)
-	paidTotals := make(map[string]int64)
-	for i := 0; i < bounties.Size(); i++ {
-		_, v := bounties.GetByIndex(i)
-		rec, _ := v.(*bountyRecord)
-		if rec == nil {
-			continue
-		}
-		total++
-		var totals map[string]int64
-		if rec.paid {
-			paid++
-			totals = paidTotals
-		} else {
-			unpaid++
-			totals = unpaidTotals
-		}
-		for _, c := range rec.amount {
-			_ = addToTotal(totals, c)
-		}
-	}
-
 	b.WriteString("## Summary\n\n")
-	b.WriteString("- **Bounties:** " + strconv.FormatInt(total, 10) +
-		" total (" + strconv.FormatInt(unpaid, 10) + " unpaid, " +
-		strconv.FormatInt(paid, 10) + " paid)\n")
-	b.WriteString("- **Unpaid total:** " + sanitize.InlineCode(totalsString(unpaidTotals)) + "\n")
-	b.WriteString("- **Paid total:** " + sanitize.InlineCode(totalsString(paidTotals)) + "\n")
+	b.WriteString("- **Bounties:** " + strconv.Itoa(bounties.Size()) +
+		" total (" + strconv.Itoa(unpaidIndex.records.Size()) + " unpaid, " +
+		strconv.Itoa(paidIndex.records.Size()) + " paid)\n")
+	b.WriteString("- **Unpaid total:** " + sanitize.InlineCode(unpaidIndex.summary()) + "\n")
+	b.WriteString("- **Paid total:** " + sanitize.InlineCode(paidIndex.summary()) + "\n")
 	b.WriteString("- **Payout batches:** " + strconv.FormatInt(PayoutCount(), 10) + "\n")
 	b.WriteString("- **Moderators:** " + strconv.FormatInt(ModeratorCount(), 10) + "\n")
 
@@ -153,43 +146,16 @@ func renderHome() string {
 
 func renderBounties(req *realmpath.Request) string {
 	status := req.Query.Get("status")
-	if status != "paid" && status != "unpaid" {
+	index := bounties
+	switch status {
+	case "paid":
+		index = &paidIndex.records
+	case "unpaid":
+		index = &unpaidIndex.records
+	default:
 		status = ""
 	}
-
-	ids := make([]int64, 0)
-	for i := bounties.Size() - 1; i >= 0; i-- {
-		_, v := bounties.GetByIndex(i)
-		rec, _ := v.(*bountyRecord)
-		if rec == nil {
-			continue
-		}
-		if status == "paid" && !rec.paid {
-			continue
-		}
-		if status == "unpaid" && rec.paid {
-			continue
-		}
-		ids = append(ids, rec.id)
-	}
-
-	total := len(ids)
-	totalPages := 0
-	if total > 0 {
-		totalPages = (total + defaultPageSize - 1) / defaultPageSize
-	}
-	page := parsePage(req)
-	if totalPages > 0 && page > totalPages {
-		page = totalPages
-	}
-	start := (page - 1) * defaultPageSize
-	if start > total {
-		start = total
-	}
-	end := start + defaultPageSize
-	if end > total {
-		end = total
-	}
+	page, totalPages := pages(req, index.Size())
 
 	var b strings.Builder
 	b.WriteString(md.H2("Security Bounties"))
@@ -213,34 +179,32 @@ func renderBounties(req *realmpath.Request) string {
 	}
 	b.WriteString("\n\n")
 
-	if total == 0 {
+	if index.Size() == 0 {
 		b.WriteString("No bounties found.\n")
 	} else {
-		for i := start; i < end; i++ {
-			rec := getBountyRec(ids[i])
-			if rec == nil {
-				continue
-			}
-			renderBountyListItem(&b, rec)
-		}
+		index.ReverseIterateByOffset((page-1)*defaultPageSize, defaultPageSize, func(_ string, value any) bool {
+			renderBountyListItem(&b, value.(*bountyRecord), status, page)
+			return false
+		})
 		b.WriteString(renderPager("bounties", status, page, totalPages))
 	}
 	b.WriteString("\n" + md.Link("← Back to overview", realmURLPath) + "\n")
 	return b.String()
 }
 
-func renderBountyListItem(b *strings.Builder, rec *bountyRecord) {
+func renderBountyListItem(b *strings.Builder, rec *bountyRecord, status string, page int) {
 	title := "Bounty #" + strconv.FormatInt(rec.id, 10)
 	if rec.title != "" {
 		title += " — " + rec.title
 	}
-	b.WriteString("### " + md.Link(title, bountyURL(rec.id)) + "\n\n")
+	b.WriteString("### " + md.Link(title, realmPageURL("bounties/"+strconv.FormatInt(rec.id, 10), status, page)) + "\n\n")
 	b.WriteString("Status: **" + statusLabel(rec) + "**")
 	if rec.ref != "" {
 		b.WriteString(" · Ref: " + sanitize.InlineText(rec.ref))
 	}
-	b.WriteString("\n")
-	b.WriteString("Recipient: " + sanitize.InlineText(rec.recipientName))
+	// Two trailing spaces make a CommonMark hard line break in list items.
+	b.WriteString("  \n")
+	b.WriteString("Recipient: " + recipientDisplay(rec))
 	if rec.recipientAddr.IsValid() {
 		b.WriteString(" (" + sanitize.InlineCode(rec.recipientAddr.String()) + ")")
 	} else {
@@ -262,15 +226,16 @@ func statusLabel(rec *bountyRecord) string {
 	return "Unpaid"
 }
 
-func renderBountyDetail(idStr string) string {
+func renderBountyDetail(idStr string, req *realmpath.Request) string {
+	back := realmPageURL("bounties", req.Query.Get("status"), parsePage(req))
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil || id <= 0 {
-		return "# Invalid bounty ID\n\n" + md.Link("← Back to bounties", realmPageURL("bounties", "", 1)) + "\n"
+		return "# Invalid bounty ID\n\n" + md.Link("← Back to bounties", back) + "\n"
 	}
 	rec := getBountyRec(id)
 	if rec == nil {
 		return "# Bounty Not Found\n\nNo bounty with ID " + strconv.FormatInt(id, 10) +
-			" exists.\n\n" + md.Link("← Back to bounties", realmPageURL("bounties", "", 1)) + "\n"
+			" exists.\n\n" + md.Link("← Back to bounties", back) + "\n"
 	}
 
 	var b strings.Builder
@@ -299,7 +264,7 @@ func renderBountyDetail(idStr string) string {
 			b.WriteString("- **Link:** _invalid URL omitted_\n")
 		}
 	}
-	b.WriteString("- **Recipient:** " + sanitize.InlineText(rec.recipientName) + "\n")
+	b.WriteString("- **Recipient:** " + recipientDisplay(rec) + "\n")
 	if rec.recipientAddr.IsValid() {
 		b.WriteString("- **Payout address:** " + sanitize.InlineCode(rec.recipientAddr.String()) + "\n")
 	} else {
@@ -311,67 +276,42 @@ func renderBountyDetail(idStr string) string {
 		b.WriteString("\n## Notes\n\n")
 		b.WriteString(sanitize.Block(rec.notes))
 	}
-	b.WriteString("\n" + md.Link("← Back to bounties", realmPageURL("bounties", "", 1)) + "\n")
+	b.WriteString("\n" + md.Link("← Back to bounties", back) + "\n")
 	return b.String()
 }
 
 func renderPayouts(req *realmpath.Request) string {
-	total := payouts.Size()
-	totalPages := 0
-	if total > 0 {
-		totalPages = (total + defaultPageSize - 1) / defaultPageSize
-	}
-	page := parsePage(req)
-	if totalPages > 0 && page > totalPages {
-		page = totalPages
-	}
-	start := (page - 1) * defaultPageSize
-	if start > total {
-		start = total
-	}
-	end := start + defaultPageSize
-	if end > total {
-		end = total
-	}
+	page, totalPages := pages(req, payouts.Size())
 
 	var b strings.Builder
 	b.WriteString(md.H2("Payout History") + "\n\n")
-	if total == 0 {
+	if payouts.Size() == 0 {
 		b.WriteString("No payouts yet.\n")
 	} else {
-		for offset := start; offset < end; offset++ {
-			idx := total - 1 - offset
-			_, v := payouts.GetByIndex(idx)
-			rec, _ := v.(*payoutRecord)
-			if rec == nil {
-				continue
-			}
-			totals := make(map[string]int64)
-			for _, r := range rec.records {
-				for _, c := range r.Amount {
-					_ = addToTotal(totals, c)
-				}
-			}
-			b.WriteString("### " + md.Link("Payout #"+strconv.FormatInt(rec.id, 10), payoutURL(rec.id)) + "\n\n")
+		payouts.ReverseIterateByOffset((page-1)*defaultPageSize, defaultPageSize, func(_ string, value any) bool {
+			rec := value.(*payoutRecord)
+			b.WriteString("### " + md.Link("Payout #"+strconv.FormatInt(rec.id, 10), realmPageURL("payouts/"+strconv.FormatInt(rec.id, 10), "", page)) + "\n\n")
 			b.WriteString("Height: " + strconv.FormatInt(rec.height, 10) +
 				" · Bounties paid: " + strconv.Itoa(len(rec.records)) +
-				" · Total: " + sanitize.InlineCode(totalsString(totals)) + "\n\n---\n\n")
-		}
+				" · Total: " + sanitize.InlineCode(rec.total) + "\n\n---\n\n")
+			return false
+		})
 		b.WriteString(renderPager("payouts", "", page, totalPages))
 	}
 	b.WriteString("\n" + md.Link("← Back to overview", realmURLPath) + "\n")
 	return b.String()
 }
 
-func renderPayoutDetail(idStr string) string {
+func renderPayoutDetail(idStr string, req *realmpath.Request) string {
+	back := realmPageURL("payouts", "", parsePage(req))
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil || id <= 0 {
-		return "# Invalid payout ID\n\n" + md.Link("← Back to payouts", realmPageURL("payouts", "", 1)) + "\n"
+		return "# Invalid payout ID\n\n" + md.Link("← Back to payouts", back) + "\n"
 	}
 	rec := getPayoutRec(id)
 	if rec == nil {
 		return "# Payout Not Found\n\nNo payout with ID " + strconv.FormatInt(id, 10) +
-			" exists.\n\n" + md.Link("← Back to payouts", realmPageURL("payouts", "", 1)) + "\n"
+			" exists.\n\n" + md.Link("← Back to payouts", back) + "\n"
 	}
 	var b strings.Builder
 	b.WriteString(md.H1("Payout #" + strconv.FormatInt(rec.id, 10) + "\n\n"))
@@ -382,7 +322,7 @@ func renderPayoutDetail(idStr string) string {
 			": " + sanitize.InlineCode(r.Amount.String()) +
 			" to " + sanitize.InlineCode(r.Target.String()) + "\n")
 	}
-	b.WriteString("\n" + md.Link("← Back to payouts", realmPageURL("payouts", "", 1)) + "\n")
+	b.WriteString("\n" + md.Link("← Back to payouts", back) + "\n")
 	return b.String()
 }
 
@@ -395,7 +335,7 @@ func renderModerators() string {
 		b.WriteString("No moderators configured.\n")
 	} else {
 		for _, addr := range mods {
-			b.WriteString("- " + sanitize.InlineCode(addr.String()) + "\n")
+			b.WriteString("- " + addressDisplay(addr) + "\n")
 		}
 	}
 	b.WriteString("\nModerators can add, edit, and remove unpaid bounties, set recipient addresses, and edit the program outline. The owner modifies moderators and approves payouts.\n")

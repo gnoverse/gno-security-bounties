@@ -2,9 +2,13 @@ package security_bounties
 
 import (
 	"chain"
+	"chain/runtime"
 	"errors"
+	"regexp"
 	"sort"
 	"strings"
+
+	"gno.land/p/moul/authz/v0"
 )
 
 func requireLive(_ int, rlm realm) error {
@@ -24,17 +28,87 @@ func requireModerator(_ int, rlm realm) error {
 	return nil
 }
 
-func validateOptionalAddress(addr address) error {
-	if string(addr) == "" {
-		return nil
-	}
+// Validate the original spelling first: mixed-case Bech32 is invalid.
+func canonicalAddress(addr address) address {
 	if !addr.IsValid() {
-		return errors.New("invalid recipient address")
+		return ""
 	}
-	return nil
+	return address(strings.ToLower(addr.String()))
 }
 
-func validateBountyFields(ref, title, link, notes, recipientName string, recipientAddr address) error {
+func moderatorAddress(addr address) address {
+	addr = canonicalAddress(addr)
+	if addr == "" {
+		panic("invalid moderator address")
+	}
+	return addr
+}
+
+func ownerAddress(addr address) address {
+	addr = canonicalAddress(addr)
+	if addr == "" || addr == chain.PackageAddress(realmPkgPath) {
+		panic("invalid owner address")
+	}
+	return addr
+}
+
+// realmSegments matches the VM's package segment grammar, allowing single
+// hyphens or underscores only between alphanumeric runs. The authz constructor
+// accepts relative paths, which hash to a different address; requireOwnerPath
+// combines this grammar with the chain domain and length checks.
+var realmSegments = regexp.MustCompile(`^([a-z][a-z0-9]*([-_][a-z0-9]+)*)(/[a-z][a-z0-9]*([-_][a-z0-9]+)*)*$`)
+
+func requireOwnerPath(path string) {
+	rest, ok := strings.CutPrefix(path, runtime.ChainDomain()+"/r/")
+	if !ok || len(path) > 256 || path == realmPkgPath || strings.HasSuffix(path, "_test") || !realmSegments.MatchString(rest) {
+		panic("invalid owner realm path")
+	}
+}
+
+// A caller may also supply a prebuilt authz authority. Reject malformed
+// built-ins without rewriting custom handlers or their proposer policy.
+func validateAuthority(authority authz.Authority) {
+	switch a := authority.(type) {
+	case *authz.MemberAuthority:
+		if a == nil || a.Tree().Size() == 0 {
+			panic("missing owner address")
+		}
+		a.Tree().Iterate("", "", func(key string, _ any) bool {
+			if ownerAddress(address(key)).String() != key {
+				panic("noncanonical owner address")
+			}
+			return false
+		})
+	case *authz.ContractAuthority:
+		// authz/v0 exposes the path only in its canonical String form.
+		s, _ := strings.CutPrefix(a.String(), "contract_authority[contract=")
+		path, _, _ := strings.Cut(s, ",proposer=")
+		requireOwnerPath(path)
+	}
+}
+
+func recipientKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func recipientAddress(name string, addr address) (address, error) {
+	if addr != "" {
+		addr = canonicalAddress(addr)
+		if addr == "" || addr == chain.PackageAddress(realmPkgPath) {
+			return "", errors.New("invalid recipient address")
+		}
+	}
+	locked, ok := recipientAddresses.Get(recipientKey(name)).(address)
+	if !ok {
+		return addr, nil
+	}
+	if addr != "" && addr != locked {
+		return "", errors.New("recipient address is locked")
+	}
+	return locked, nil
+}
+
+func validateBountyFields(ref, title, link, notes, recipientName string) error {
 	if len(ref) > maxRefLen {
 		return errors.New("advisory reference is too long")
 	}
@@ -53,7 +127,7 @@ func validateBountyFields(ref, title, link, notes, recipientName string, recipie
 	if len(recipientName) > maxRecipientNameLen {
 		return errors.New("recipient name is too long")
 	}
-	return validateOptionalAddress(recipientAddr)
+	return nil
 }
 
 func validateDenom(denom string) error {

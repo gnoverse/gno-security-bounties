@@ -13,22 +13,32 @@ import (
 	"gno.land/p/nt/testutils/v0"
 	"gno.land/p/nt/uassert/v0"
 	fixture "gno.land/r/gnoland/security_bounties_fixture/v2"
-	"gno.land/r/gov/dao"
 )
 
+// Shared test identities and default actors used across unit tests.
 var (
+	// ownerAddr is the initial owner test address.
 	ownerAddr = testutils.TestAddress("owner")
-	newOwner  = testutils.TestAddress("new-owner")
-	modAddr   = testutils.TestAddress("moderator")
+	// newOwner is the replacement owner test address.
+	newOwner = testutils.TestAddress("new-owner")
+	// modAddr is the moderator test address.
+	modAddr = testutils.TestAddress("moderator")
+	// aliceAddr is the alice test recipient address.
 	aliceAddr = testutils.TestAddress("alice")
-	bobAddr   = testutils.TestAddress("bob")
+	// bobAddr is the bob test recipient address.
+	bobAddr = testutils.TestAddress("bob")
+	// carolAddr is the carol test recipient address.
 	carolAddr = testutils.TestAddress("carol")
-	stranger  = testutils.TestAddress("stranger")
+	// stranger is an unauthorized test address.
+	stranger = testutils.TestAddress("stranger")
 )
 
 func resetTestState() {
 	bounties = bptree.NewBPTree32()
 	payouts = bptree.NewBPTree32()
+	recipientAddresses = bptree.NewBPTree32()
+	unpaidIndex = bountyIndex{}
+	paidIndex = bountyIndex{}
 	moderators = addrset.Set{}
 	nextBountyID = 1
 	nextPayoutID = 1
@@ -45,6 +55,8 @@ func fundTestRealm(coins chain.Coins) {
 	testing.IssueCoins(chain.PackageAddress(realmPkgPath), coins)
 }
 
+// TestModeratorAndBountyLifecycle exercises moderator authorization, validation,
+// edits, removal, and ID monotonicity.
 func TestModeratorAndBountyLifecycle(cur realm, t *testing.T) {
 	resetTestState()
 
@@ -199,6 +211,8 @@ func TestModeratorAndBountyLifecycle(cur realm, t *testing.T) {
 	}
 }
 
+// TestPayoutFlow exercises atomic payout validation, balances, payout history,
+// paid-bounty immutability, and subset payouts.
 func TestPayoutFlow(cur realm, t *testing.T) {
 	resetTestState()
 	testing.SetRealm(testing.NewUserRealm(ownerAddr))
@@ -356,6 +370,7 @@ func TestPayoutFlow(cur realm, t *testing.T) {
 	}
 }
 
+// TestOwnershipAndProposals exercises ownership transfers and proposal builders.
 func TestOwnershipAndProposals(cur realm, t *testing.T) {
 	resetTestState()
 
@@ -417,92 +432,130 @@ func TestOwnershipAndProposals(cur realm, t *testing.T) {
 
 // --- upgrade routing test mock ---
 
+// mockProgram is an in-package BountyProgram test double that records routed
+// calls and supports proxy-bank payouts.
 type mockProgram struct {
-	renderCalls     int
-	addBountyCalls  int
-	updateCalls     int
-	removeCalls     int
-	outlineCalls    int
-	addModCalls     int
-	removeModCalls  int
-	transferCalls   int
-	payoutCalls     int
-	addModPropCalls int
-	remModPropCalls int
-	payoutPropCalls int
+	renderCalls    int
+	addBountyCalls int
+	updateCalls    int
+	removeCalls    int
+	outlineCalls   int
+	addModCalls    int
+	removeModCalls int
+	transferCalls  int
+	payoutCalls    int
+	version        string
 }
 
+// UpgradeInfo implements bt.BountyProgram using the mock version.
+func (m *mockProgram) UpgradeInfo(cur realm) bt.UpgradeInfo {
+	return bt.NewUpgradeInfo(0, cur, m, m.version, m.version)
+}
+
+// Render implements bt.BountyProgram with a recorded call count.
 func (m *mockProgram) Render(cur realm, path string) string {
 	m.renderCalls++
 	return "mock-render:" + path
 }
 
-func (m *mockProgram) BountyCount() int64    { return 42 }
-func (m *mockProgram) PayoutCount() int64    { return 7 }
+// BountyCount implements bt.BountyProgram with a fixed count.
+func (m *mockProgram) BountyCount() int64 { return 42 }
+
+// PayoutCount implements bt.BountyProgram with a fixed count.
+func (m *mockProgram) PayoutCount() int64 { return 7 }
+
+// ModeratorCount implements bt.BountyProgram with a fixed count.
 func (m *mockProgram) ModeratorCount() int64 { return 3 }
-func (m *mockProgram) Outline() string       { return "mock-outline" }
-func (m *mockProgram) Authority() string     { return "mock-authority" }
+
+// Outline implements bt.BountyProgram with a fixed outline.
+func (m *mockProgram) Outline() string { return "mock-outline" }
+
+// Authority implements bt.BountyProgram with a fixed description.
+func (m *mockProgram) Authority() string { return "mock-authority" }
+
+// IsModerator implements bt.BountyProgram for a fixed moderator.
 func (m *mockProgram) IsModerator(addr address) bool {
 	return addr == carolAddr
 }
+
+// GetModerators implements bt.BountyProgram with one fixed moderator.
 func (m *mockProgram) GetModerators() []address { return []address{carolAddr} }
+
+// GetBounty implements bt.BountyProgram for routing tests.
 func (m *mockProgram) GetBounty(id int64) (bt.Bounty, bool) {
-	return bt.Bounty{ID: id, Ref: "mock-ref", RecipientName: "mock-user"}, true
+	return bt.Bounty{ID: id, Ref: "mock-ref", RecipientName: "alice", RecipientAddr: aliceAddr, Amount: chain.Coins{{Denom: "ugnot", Amount: 10}}, Status: bt.StatusUnpaid}, true
 }
+
+// ListBounties implements bt.BountyProgram with one placeholder bounty.
 func (m *mockProgram) ListBounties(offset, count int) []bt.Bounty {
 	return []bt.Bounty{{ID: 900}}
 }
+
+// GetPayout implements bt.BountyProgram for routing tests.
 func (m *mockProgram) GetPayout(id int64) (bt.Payout, bool) {
 	return bt.Payout{ID: id, Height: 99}, true
 }
+
+// ListPayouts implements bt.BountyProgram with one placeholder payout.
 func (m *mockProgram) ListPayouts(offset, count int) []bt.Payout {
 	return []bt.Payout{{ID: 700}}
 }
+
+// AddBounty implements bt.BountyProgram and records the routed call.
 func (m *mockProgram) AddBounty(_ int, rlm realm, ref, title, link, notes, recipientName string, recipientAddr address, amount chain.Coins) (int64, error) {
 	m.addBountyCalls++
 	return 99, nil
 }
+
+// UpdateBounty implements bt.BountyProgram and records the routed call.
 func (m *mockProgram) UpdateBounty(_ int, rlm realm, id int64, ref, title, link, notes, recipientName string, recipientAddr address, amount chain.Coins) error {
 	m.updateCalls++
 	return nil
 }
+
+// RemoveBounty implements bt.BountyProgram and records the routed call.
 func (m *mockProgram) RemoveBounty(_ int, rlm realm, id int64) error {
 	m.removeCalls++
 	return nil
 }
+
+// SetOutline implements bt.BountyProgram and records the routed call.
 func (m *mockProgram) SetOutline(_ int, rlm realm, outline string) error {
 	m.outlineCalls++
 	return nil
 }
+
+// AddModerator implements bt.BountyProgram and records the routed call.
 func (m *mockProgram) AddModerator(_ int, rlm realm, addr address) error {
 	m.addModCalls++
 	return nil
 }
+
+// RemoveModerator implements bt.BountyProgram and records the routed call.
 func (m *mockProgram) RemoveModerator(_ int, rlm realm, addr address) error {
 	m.removeModCalls++
 	return nil
 }
+
+// TransferOwnership implements bt.BountyProgram and records the routed call.
 func (m *mockProgram) TransferOwnership(_ int, rlm realm, newAuthority authz.Authority) error {
 	m.transferCalls++
 	return nil
 }
+
+// Payout implements bt.BountyProgram and spends from the proxy bank.
 func (m *mockProgram) Payout(_ int, rlm realm, records []bt.Record) error {
+	banker.NewBanker(banker.BankerTypeRealmSend, rlm).SendCoins(rlm.Address(), records[0].Target, records[0].Amount)
 	m.payoutCalls++
 	return nil
 }
-func (m *mockProgram) NewAddModeratorProposal(cur realm, addr address) any {
-	m.addModPropCalls++
-	return dao.NewProposalRequest("mock-add-mod", "", nil)
-}
-func (m *mockProgram) NewRemoveModeratorProposal(cur realm, addr address) any {
-	m.remModPropCalls++
-	return dao.NewProposalRequest("mock-remove-mod", "", nil)
-}
-func (m *mockProgram) NewPayoutProposal(cur realm, records []bt.Record) any {
-	m.payoutPropCalls++
-	return dao.NewProposalRequest("mock-payout", "", nil)
+
+func callSetUpgrade(cur realm, impl bt.BountyProgram, info *bt.UpgradeInfo) error {
+	return setUpgrade(0, cur, impl, info)
 }
 
+// TestUpgradeRouting exercises upgrade routing, configuration snapshot
+// invalidation, ownership synchronization, and rollback from the v1 copy.
 func TestUpgradeRouting(cur realm, t *testing.T) {
 	resetTestState()
 	testing.SetRealm(testing.NewUserRealm(ownerAddr))
@@ -511,7 +564,7 @@ func TestUpgradeRouting(cur realm, t *testing.T) {
 	testing.SetRealm(testing.NewUserRealm(modAddr))
 	id := AddBounty(cross(cur), "ref", "", "", "", "alice", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 10}})
 
-	m := &mockProgram{}
+	m := &mockProgram{version: "v1"}
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	expectPanic(t, cur, "non-owner SetUpgrade", func() {
 		SetUpgrade(cross(cur), m)
@@ -522,6 +575,7 @@ func TestUpgradeRouting(cur realm, t *testing.T) {
 
 	// Owner sets the interface.
 	testing.SetRealm(testing.NewUserRealm(ownerAddr))
+	AddModerator(cross(cur), ownerAddr)
 	SetUpgrade(cross(cur), m)
 	if upgraded == nil {
 		t.Fatalf("upgrade not set")
@@ -561,11 +615,11 @@ func TestUpgradeRouting(cur realm, t *testing.T) {
 	if gotID != 99 || m.addBountyCalls != 1 {
 		t.Fatalf("AddBounty did not route")
 	}
-	UpdateBounty(cross(cur), 5, "r", "t", "l", "n", "u", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 1}})
+	UpdateBounty(cross(cur), gotID, "r", "t", "l", "n", "u", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 1}})
 	if m.updateCalls != 1 {
 		t.Fatalf("UpdateBounty did not route")
 	}
-	RemoveBounty(cross(cur), 5)
+	RemoveBounty(cross(cur), gotID)
 	if m.removeCalls != 1 {
 		t.Fatalf("RemoveBounty did not route")
 	}
@@ -581,21 +635,14 @@ func TestUpgradeRouting(cur realm, t *testing.T) {
 	if m.removeModCalls != 1 {
 		t.Fatalf("RemoveModerator did not route")
 	}
-	Payout(cross(cur), []bt.Record{{ID: 900, Target: aliceAddr, Amount: chain.Coins{{Denom: "ugnot", Amount: 1}}}})
+	records := []bt.Record{{ID: id, Target: aliceAddr, Amount: chain.Coins{{Denom: "ugnot", Amount: 10}}}}
+	req := NewPayoutProposal(cross(cur), records)
+	if !strings.Contains(req.Description(), "10ugnot") {
+		t.Fatal("proxy proposal did not describe the active payout")
+	}
+	Payout(cross(cur), records)
 	if m.payoutCalls != 1 {
 		t.Fatalf("Payout did not route")
-	}
-	if r := NewAddModeratorProposal(cross(cur), aliceAddr); r.Title() != "mock-add-mod" || m.addModPropCalls != 1 {
-		t.Fatalf("NewAddModeratorProposal did not route")
-	}
-	if r := NewRemoveModeratorProposal(cross(cur), aliceAddr); r.Title() != "mock-remove-mod" {
-		t.Fatalf("NewRemoveModeratorProposal did not route")
-	}
-	if m.remModPropCalls != 1 {
-		t.Fatalf("remove mod proposal count wrong")
-	}
-	if r := NewPayoutProposal(cross(cur), []bt.Record{}); r.Title() != "mock-payout" || m.payoutPropCalls != 1 {
-		t.Fatalf("NewPayoutProposal did not route")
 	}
 
 	// Transfer ownership routes to the implementation and updates v1 authority.
@@ -612,17 +659,30 @@ func TestUpgradeRouting(cur realm, t *testing.T) {
 	if BountyCount() != 1 {
 		t.Fatalf("v1 state not restored: %d", BountyCount())
 	}
-	if Outline() != defaultOutline {
-		t.Fatalf("v1 outline not restored")
+	if Outline() != "outline" || PayoutCount() != 1 || nextBountyID != gotID+1 {
+		t.Fatal("v1 lost changes made during upgrade")
 	}
-	// Mock is no longer called.
-	before := m.payoutCalls
-	Payout(cross(cur), []bt.Record{{ID: id, Target: aliceAddr, Amount: chain.Coins{{Denom: "ugnot", Amount: 10}}}})
-	if m.payoutCalls != before {
-		t.Fatalf("mock still called after clearing upgrade")
+	if b, ok := GetBounty(id); !ok || b.Status != bt.StatusPaid {
+		t.Fatal("clearing an upgrade revived a paid bounty")
+	}
+	expectPanic(t, cur, "paid before clearing", func() { Payout(cross(cur), records) })
+	if m.payoutCalls != 1 {
+		t.Fatal("mock called after clearing upgrade")
+	}
+
+	// A proposal built for one upgrade configuration must not apply a changed one.
+	staleInfo := m.UpgradeInfo(cross(cur))
+	m.version = "v2"
+	if err := callSetUpgrade(cross(cur), m, &staleInfo); err == nil || !strings.Contains(err.Error(), "configuration changed") {
+		t.Fatalf("stale upgrade configuration not rejected: %v", err)
+	}
+	if upgraded != nil {
+		t.Fatal("stale upgrade applied")
 	}
 }
 
+// TestRenderPaginationAndSanitization exercises pages, filters, detail links,
+// and markdown sanitization.
 func TestRenderPaginationAndSanitization(cur realm, t *testing.T) {
 	resetTestState()
 	testing.SetRealm(testing.NewUserRealm(ownerAddr))
@@ -670,8 +730,12 @@ func TestRenderPaginationAndSanitization(cur realm, t *testing.T) {
 	if !strings.Contains(page2, "Page 2 of 2") || !strings.Contains(page2, "← Previous") {
 		t.Fatalf("page 2 pager missing")
 	}
-	if !strings.Contains(page2, "bounties/2") || strings.Contains(page2, "bounties/13") {
+	if !strings.Contains(page2, "bounties/2?page=2") || strings.Contains(page2, "bounties/13") {
 		t.Fatalf("page 2 contents wrong: %s", page2)
+	}
+	if !strings.Contains(Render(cross(cur), "bounties?status=unpaid&page=2"), "bounties/2?status=unpaid&page=2") ||
+		!strings.Contains(Render(cross(cur), "bounties/2?status=unpaid&page=2"), ":bounties?status=unpaid&page=2") {
+		t.Fatal("detail navigation lost page or status")
 	}
 	clamped := Render(cross(cur), "bounties?page=999")
 	if !strings.Contains(clamped, "Page 2 of 2") {
@@ -748,11 +812,16 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+// TestUpgradeCrossRealmFixture exercises upgrade routing across a real foreign
+// realm boundary using the testdata fixture.
 func TestUpgradeCrossRealmFixture(cur realm, t *testing.T) {
 	resetTestState()
 	fundTestRealm(chain.Coins{{Denom: "ugnot", Amount: 500}})
 	testing.SetRealm(testing.NewUserRealm(ownerAddr))
 
+	AddModerator(cross(cur), ownerAddr)
+	AddModerator(cross(cur), stranger)
+	first := AddBounty(cross(cur), "", "", "", "", "first", bobAddr, chain.Coins{{Denom: "ugnot", Amount: 1}})
 	prog := fixture.New(ownerAddr)
 	SetUpgrade(cross(cur), prog)
 
@@ -774,7 +843,7 @@ func TestUpgradeCrossRealmFixture(cur realm, t *testing.T) {
 	if l := ListPayouts(0, 10); len(l) != 1 || l[0].ID != 700 {
 		t.Fatalf("fixture ListPayouts wrong")
 	}
-	if PayoutCount() != 9 || ModeratorCount() != 2 || !IsModerator(ownerAddr) {
+	if PayoutCount() != 0 || ModeratorCount() != 2 || !IsModerator(ownerAddr) {
 		t.Fatalf("fixture scalar views wrong")
 	}
 	if gm := GetModerators(); len(gm) != 1 || gm[0] != ownerAddr {
@@ -786,17 +855,17 @@ func TestUpgradeCrossRealmFixture(cur realm, t *testing.T) {
 
 	// Authorized write crosses through the interface with the proxy cur
 	// token, so the fixture own owner authority accepts it.
-	got := AddBounty(cross(cur), "r", "t", "l", "n", "u", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 1}})
+	got := AddBounty(cross(cur), "r", "t", "l", "n", "u", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 25}})
 	if got != 600 || prog.AddCalls != 1 || prog.Count != 6 {
 		t.Fatalf("fixture AddBounty auth/call failed: got=%d calls=%d count=%d", got, prog.AddCalls, prog.Count)
 	}
-	UpdateBounty(cross(cur), 1, "r", "t", "l", "n", "u", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 1}})
+	UpdateBounty(cross(cur), got, "r", "tt", "l", "n", "u", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 25}})
 	if prog.UpdateCalls != 1 {
 		t.Fatalf("fixture UpdateBounty not called")
 	}
-	RemoveBounty(cross(cur), 1)
+	RemoveBounty(cross(cur), first)
 	if prog.RemoveCalls != 1 {
-		t.Fatalf("fixture RemoveBounty not called")
+		t.Fatal("fixture RemoveBounty not called")
 	}
 	SetOutline(cross(cur), "new")
 	if prog.OutlineCalls != 1 {
@@ -810,17 +879,8 @@ func TestUpgradeCrossRealmFixture(cur realm, t *testing.T) {
 	if prog.RemModCalls != 1 {
 		t.Fatalf("fixture RemoveModerator not called")
 	}
-	if r := NewAddModeratorProposal(cross(cur), modAddr); r.Title() != "fixture-add-mod" {
-		t.Fatalf("fixture add mod proposal wrong")
-	}
-	if r := NewRemoveModeratorProposal(cross(cur), modAddr); r.Title() != "fixture-remove-mod" {
-		t.Fatalf("fixture remove mod proposal wrong")
-	}
-	if r := NewPayoutProposal(cross(cur), []bt.Record{}); r.Title() != "fixture-payout" {
-		t.Fatalf("fixture payout proposal wrong")
-	}
 
-	// Unauthorized caller is rejected by the fixture own authority.
+	// A v1 moderator also has to pass the fixture's own authorization.
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	expectPanic(t, cur, "cross-realm unauthorized AddBounty", func() {
 		AddBounty(cross(cur), "r", "t", "l", "n", "u", aliceAddr, chain.Coins{{Denom: "ugnot", Amount: 1}})
@@ -831,7 +891,7 @@ func TestUpgradeCrossRealmFixture(cur realm, t *testing.T) {
 
 	// Payout uses the passed cur token to spend from the v1 proxy bank.
 	testing.SetRealm(testing.NewUserRealm(ownerAddr))
-	Payout(cross(cur), []bt.Record{{ID: 1, Target: aliceAddr, Amount: chain.Coins{{Denom: "ugnot", Amount: 25}}}})
+	Payout(cross(cur), []bt.Record{{ID: got, Target: aliceAddr, Amount: chain.Coins{{Denom: "ugnot", Amount: 25}}}})
 	if prog.PayoutCalls != 1 {
 		t.Fatalf("fixture Payout not called")
 	}
@@ -854,7 +914,11 @@ func TestUpgradeCrossRealmFixture(cur realm, t *testing.T) {
 		t.Fatalf("new owner call did not reach fixture")
 	}
 	SetUpgrade(cross(cur), nil)
-	if upgraded != nil {
-		t.Fatalf("upgrade not cleared")
+	if upgraded != nil || PayoutCount() != 1 || !IsModerator(modAddr) {
+		t.Fatalf("clear lost upgraded state")
+	}
+	b, ok := GetBounty(got)
+	if !ok || b.Status != bt.StatusPaid || b.PaidTo != aliceAddr || b.Title != "tt" {
+		t.Fatal("missing upgraded bounty after clear")
 	}
 }

@@ -24,16 +24,25 @@ import (
 	daov3init "gno.land/r/gov/dao/init/v0"
 )
 
+// realmPath is the bounty realm under test.
 const realmPath = "gno.land/r/gnoland/security_bounties/v1"
 
+// Shared test addresses and actors for the smoke test.
 var (
-	member     = testutils.TestAddress("smoke-member")
+	// member is the GovDAO voter test address.
+	member = testutils.TestAddress("smoke-member")
+	// moderator1 is the first bounty moderator test address.
 	moderator1 = testutils.TestAddress("smoke-mod-1")
+	// moderator2 is the second bounty moderator test address.
 	moderator2 = testutils.TestAddress("smoke-mod-2")
-	alice      = testutils.TestAddress("smoke-alice")
-	bob        = testutils.TestAddress("smoke-bob")
-	carol      = testutils.TestAddress("smoke-carol")
-	dave       = testutils.TestAddress("smoke-dave")
+	// alice is a bounty recipient test address.
+	alice = testutils.TestAddress("smoke-alice")
+	// bob is a bounty recipient test address.
+	bob = testutils.TestAddress("smoke-bob")
+	// carol is a bounty recipient test address.
+	carol = testutils.TestAddress("smoke-carol")
+	// dave is a bounty recipient test address.
+	dave = testutils.TestAddress("smoke-dave")
 )
 
 func must(cond bool, msg string) {
